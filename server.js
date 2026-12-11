@@ -7,9 +7,11 @@ const { URL } = require('url');
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-// High-speed In-Memory Cache
+// High-speed In-Memory Cache (with max size guard)
 const CONVERT_CACHE = new Map();
 const CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_CACHE_ENTRIES = 200;
+const VERCEL_MAX_PROXY_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel limit is 4.5 MB)
 
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -40,19 +42,47 @@ function extractVideoId(inputUrl) {
     return null;
 }
 
-function fetchJson(targetUrl, options = {}) {
+function isAllowedExternalUrl(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        const host = parsed.hostname.toLowerCase();
+        if (
+            host === 'localhost' ||
+            host === '::1' ||
+            host.startsWith('127.') ||
+            host.startsWith('10.') ||
+            host.startsWith('192.168.') ||
+            host.startsWith('169.254.') ||
+            /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+        ) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function fetchJson(targetUrl, options = {}, redirectsLeft = 5) {
     return new Promise((resolve, reject) => {
+        if (redirectsLeft <= 0) {
+            return reject(new Error('Too many redirects'));
+        }
         try {
             const parsed = new URL(targetUrl);
+            const method = options.method || 'GET';
+            const headers = Object.assign({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Accept': 'application/json, text/plain, */*'
+            }, options.headers || {});
+
             const reqOptions = {
                 hostname: parsed.hostname,
                 port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
                 path: parsed.pathname + parsed.search,
-                method: options.method || 'GET',
-                headers: options.headers || {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    'Accept': 'application/json, text/plain, */*'
-                },
+                method,
+                headers,
                 timeout: options.timeout || 15000
             };
 
@@ -62,7 +92,13 @@ function fetchJson(targetUrl, options = {}) {
                     const nextUrl = res.headers.location.startsWith('http')
                         ? res.headers.location
                         : new URL(res.headers.location, targetUrl).href;
-                    return fetchJson(nextUrl, options).then(resolve).catch(reject);
+                    const nextOptions = { ...options };
+                    if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303) {
+                        nextOptions.method = 'GET';
+                        delete nextOptions.body;
+                    }
+                    res.resume();
+                    return fetchJson(nextUrl, nextOptions, redirectsLeft - 1).then(resolve).catch(reject);
                 }
 
                 let data = '';
@@ -92,91 +128,146 @@ function fetchJson(targetUrl, options = {}) {
     });
 }
 
-// Provider 1: Loader.to
+// Provider 1: Loader.to (video-download-api.com) - requires LOADER_API_KEY env var
 async function convertViaLoaderTo(videoUrl, format, quality) {
+    const apiKey = (process.env.LOADER_API_KEY || process.env.VIDEO_DOWNLOAD_API_KEY || '').trim();
     let fmt = (format || 'mp3').toLowerCase();
     if (fmt === 'mp4') {
-        fmt = (quality === '1080' || quality === '720' || quality === '480' || quality === '360') ? quality : '720';
+        fmt = ['1080', '720', '480', '360'].includes(String(quality)) ? String(quality) : '720';
+    } else if (fmt === 'webm') {
+        fmt = 'webm';
     }
 
-    const startUrl = `https://loader.to/ajax/download.php?format=${encodeURIComponent(fmt)}&url=${encodeURIComponent(videoUrl)}`;
+    let startUrl = `https://loader.to/ajax/download.php?format=${encodeURIComponent(fmt)}&url=${encodeURIComponent(videoUrl)}`;
+    if (apiKey) {
+        startUrl += `&apikey=${encodeURIComponent(apiKey)}`;
+    }
+
     console.log(`[*] [Loader.to] เริ่มแปลง: ${fmt.toUpperCase()} (${videoUrl})`);
-    
+
     const startRes = await fetchJson(startUrl, { timeout: 15000 });
+    if (startRes.status === 403 || (startRes.data && startRes.data.error_code === 'api_key_required')) {
+        throw new Error('Loader.to ต้องใช้ LOADER_API_KEY (กรุณาตั้งค่าใน Environment Variables)');
+    }
     if (!startRes.data || !startRes.data.id) {
-        throw new Error('Loader.to ไม่ตอบสนอง');
+        throw new Error((startRes.data && startRes.data.message) || 'Loader.to ไม่ตอบสนอง');
     }
 
     const taskId = startRes.data.id;
     const progressUrl = startRes.data.progress_url || `https://loader.to/ajax/progress.php?id=${taskId}`;
 
-    for (let i = 1; i <= 60; i++) {
-        await new Promise(r => setTimeout(r, 1000));
+    // Poll up to 25 times x 1.5s (~37.5s) to stay within Vercel maxDuration
+    for (let i = 1; i <= 25; i++) {
+        await new Promise(r => setTimeout(r, 1500));
         const pRes = await fetchJson(progressUrl, { timeout: 8000 }).catch(() => null);
         if (pRes && pRes.data) {
             if (pRes.data.download_url) {
                 return pRes.data.download_url;
             }
-            if (pRes.data.success === 1 && pRes.data.progress >= 1000 && pRes.data.download_url) {
-                return pRes.data.download_url;
+            if (pRes.data.success === 1 && !pRes.data.download_url) {
+                throw new Error(pRes.data.text || 'Loader.to แปลงไฟล์ไม่สำเร็จ');
             }
         }
     }
     throw new Error('Loader.to ประมวลผลช้าเกินกำหนด');
 }
 
-// Provider 2: Cobalt Direct Stream
+// Provider 2: Cobalt v10/v11 API (supports custom COBALT_API_URL & COBALT_API_KEY)
 async function convertViaCobalt(videoUrl, format, quality) {
-    console.log(`[*] [Cobalt] เริ่มดึงลิงก์ตรงสำรอง...`);
-    const isAudio = ['mp3', 'm4a', 'wav', 'flac', 'aac'].includes(format.toLowerCase());
-    
-    const res = await fetchJson('https://co.wuk.sh/api/json', {
+    const cobaltBaseUrl = (process.env.COBALT_API_URL || 'https://api.cobalt.tools').replace(/\/+$/, '');
+    const cobaltApiKey = (process.env.COBALT_API_KEY || '').trim();
+
+    console.log(`[*] [Cobalt] เริ่มดึงลิงก์ตรงจาก ${cobaltBaseUrl}...`);
+    const fmt = (format || 'mp3').toLowerCase();
+    const isAudio = ['mp3', 'm4a', 'wav', 'flac', 'aac'].includes(fmt);
+
+    const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'YT-Convert-PRO/1.0'
+    };
+    if (cobaltApiKey) {
+        headers['Authorization'] = `Api-Key ${cobaltApiKey}`;
+    }
+
+    const res = await fetchJson(`${cobaltBaseUrl}/`, {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0'
-        },
+        headers,
         body: {
             url: videoUrl,
-            vQuality: quality || '720',
-            aFormat: isAudio ? format.toLowerCase() : 'mp3',
-            isAudioOnly: isAudio
+            downloadMode: isAudio ? 'audio' : 'auto',
+            audioFormat: isAudio ? (fmt === 'm4a' ? 'best' : fmt) : 'mp3',
+            audioBitrate: isAudio ? String(quality || '320') : '320',
+            videoQuality: isAudio ? '720' : String(quality || '720')
         },
-        timeout: 12000
+        timeout: 15000
     });
 
-    if (res.data && res.data.url) {
-        return res.data.url;
+    if (res.data) {
+        if (res.data.url) {
+            return res.data.url;
+        }
+        if (res.data.status === 'picker' && Array.isArray(res.data.picker) && res.data.picker[0]?.url) {
+            return res.data.picker[0].url;
+        }
+        if (res.data.status === 'error' && res.data.error?.code) {
+            throw new Error(`Cobalt API: ${res.data.error.code}`);
+        }
     }
     throw new Error('Cobalt API ไม่สามารถสร้างลิงก์ได้');
 }
 
 // Master Converter
 async function convertVideoSmart(videoUrl, format, quality) {
+    const errors = [];
+
     try {
         return await convertViaLoaderTo(videoUrl, format, quality);
     } catch (err1) {
-        console.warn(`[!] Loader.to ล้มเหลว (${err1.message}) -> กำลังสลับไปใช้ API สำรอง...`);
-        const tryQuality = (quality === '1080') ? '720' : quality;
-        
+        errors.push(err1.message);
+        console.warn(`[!] Loader.to ล้มเหลว (${err1.message}) -> กำลังสลับไปใช้ Cobalt API...`);
+    }
+
+    const tryQuality = (quality === '1080') ? '720' : quality;
+    try {
+        return await convertViaCobalt(videoUrl, format, tryQuality);
+    } catch (err2) {
+        errors.push(err2.message);
+        console.warn(`[!] Cobalt ล้มเหลว (${err2.message})`);
+    }
+
+    if (quality === '1080' && process.env.LOADER_API_KEY) {
         try {
-            return await convertViaCobalt(videoUrl, format, tryQuality);
-        } catch (err2) {
-            if (quality === '1080') {
-                console.warn(`[!] กำลังพยายามลดความละเอียดลงเหลือ 720p เพื่อให้ดาวน์โหลดสำเร็จ...`);
-                return await convertViaLoaderTo(videoUrl, format, '720');
-            }
-            throw new Error('เซิร์ฟเวอร์แปลงไฟล์ทั้งหมดไม่ตอบสนอง กรุณาลองใหม่อีกครั้งในภายหลัง');
+            console.warn(`[!] กำลังพยายามลดความละเอียดลงเหลือ 720p...`);
+            return await convertViaLoaderTo(videoUrl, format, '720');
+        } catch (err3) {
+            errors.push(err3.message);
         }
     }
+
+    const hasMissingKey = !process.env.LOADER_API_KEY && !process.env.VIDEO_DOWNLOAD_API_KEY && !process.env.COBALT_API_KEY;
+    if (hasMissingKey) {
+        throw new Error('ยังไม่ได้ตั้งค่า API Key บนเซิร์ฟเวอร์ (กรุณาเพิ่ม LOADER_API_KEY หรือ COBALT_API_URL ใน Vercel Environment Variables)');
+    }
+    throw new Error(`เซิร์ฟเวอร์แปลงไฟล์ไม่ตอบสนอง (${errors.join(' | ')})`);
 }
 
-// Stream Request Handler (ช่วยส่งข้อมูลไฟล์แบบเต็มรูปแบบ ป้องกันปัญหาสายหลุดบน Chrome)
+function buildContentDisposition(filename) {
+    const clean = (filename || 'download.mp3').replace(/[\r\n"]/g, '_');
+    const asciiFallback = clean.replace(/[^\x20-\x7E]/g, '_') || 'download';
+    return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(clean)}`;
+}
+
+// Stream Request Handler
 function streamFileToClient(fileUrl, filename, req, res, redirectsLeft = 5) {
     if (redirectsLeft <= 0) {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Too many redirects from source file server.');
+    }
+
+    if (!isAllowedExternalUrl(fileUrl)) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('URL สำหรับดาวน์โหลดไฟล์ไม่ถูกต้อง');
     }
 
     try {
@@ -187,34 +278,42 @@ function streamFileToClient(fileUrl, filename, req, res, redirectsLeft = 5) {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept': '*/*'
-            }
+            },
+            timeout: 25000
         }, (proxyRes) => {
-            // Handle redirects (301, 302, 307, 308)
             if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
                 const redirectUrl = proxyRes.headers.location.startsWith('http')
                     ? proxyRes.headers.location
                     : new URL(proxyRes.headers.location, fileUrl).href;
+                proxyRes.resume();
                 return streamFileToClient(redirectUrl, filename, req, res, redirectsLeft - 1);
             }
 
             if (proxyRes.statusCode !== 200 && proxyRes.statusCode !== 206) {
+                proxyRes.resume();
                 res.writeHead(proxyRes.statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });
                 return res.end('ไม่สามารถดาวน์โหลดไฟล์ได้จากเซิร์ฟเวอร์ต้นทาง');
             }
 
+            const contentLength = parseInt(proxyRes.headers['content-length'] || '0', 10);
+            // On Vercel serverless, files > 4 MB exceed the 4.5 MB response limit -> redirect directly
+            if (process.env.VERCEL && contentLength > VERCEL_MAX_PROXY_BYTES) {
+                proxyRes.destroy();
+                res.writeHead(302, { 'Location': fileUrl });
+                return res.end();
+            }
+
             const responseHeaders = {
                 'Content-Type': proxyRes.headers['content-type'] || 'application/octet-stream',
-                'Content-Disposition': `attachment; filename="${encodeURIComponent(filename)}"`,
+                'Content-Disposition': buildContentDisposition(filename),
                 'Access-Control-Allow-Origin': '*'
             };
 
-            if (proxyRes.headers['content-length']) {
-                responseHeaders['Content-Length'] = proxyRes.headers['content-length'];
+            if (contentLength > 0) {
+                responseHeaders['Content-Length'] = String(contentLength);
             }
 
             res.writeHead(200, responseHeaders);
-
-            // Pipe stream directly
             proxyRes.pipe(res);
 
             proxyRes.on('error', (err) => {
@@ -224,6 +323,14 @@ function streamFileToClient(fileUrl, filename, req, res, redirectsLeft = 5) {
                     res.end();
                 }
             });
+        });
+
+        proxyReq.on('timeout', () => {
+            proxyReq.destroy();
+            if (!res.headersSent) {
+                res.writeHead(504, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('หมดเวลาการเชื่อมต่อเซิร์ฟเวอร์ต้นทาง');
+            }
         });
 
         proxyReq.on('error', (err) => {
@@ -253,8 +360,21 @@ const server = http.createServer(async (req, res) => {
         return res.end();
     }
 
-    const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
+    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost:' + PORT}`);
     const pathname = parsedUrl.pathname;
+
+    // 0. API: Health / Config Check
+    if (req.method === 'GET' && pathname === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({
+            ok: true,
+            providers: {
+                loaderConfigured: Boolean(process.env.LOADER_API_KEY || process.env.VIDEO_DOWNLOAD_API_KEY),
+                cobaltUrl: process.env.COBALT_API_URL || 'https://api.cobalt.tools',
+                cobaltKeyConfigured: Boolean(process.env.COBALT_API_KEY)
+            }
+        }));
+    }
 
     // 1. API: Get Video Info
     if (req.method === 'GET' && pathname === '/api/info') {
@@ -295,7 +415,7 @@ const server = http.createServer(async (req, res) => {
         req.on('end', async () => {
             try {
                 const body = JSON.parse(bodyStr || '{}');
-                const { url, format = 'mp3', audioQuality = '320', videoQuality = '720' } = body;
+                const { url, format = 'mp3', audioQuality = '320', videoQuality = '720', filename: requestedFilename } = body;
 
                 const videoId = extractVideoId(url);
                 if (!videoId) {
@@ -303,30 +423,37 @@ const server = http.createServer(async (req, res) => {
                     return res.end(JSON.stringify({ success: false, error: 'ลิงก์ YouTube ไม่ถูกต้อง' }));
                 }
 
+                const cleanFormat = String(format).toLowerCase();
                 const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-                const isAudio = ['mp3', 'm4a', 'wav', 'flac', 'aac'].includes(format.toLowerCase());
+                const isAudio = ['mp3', 'm4a', 'wav', 'flac', 'aac'].includes(cleanFormat);
                 const quality = isAudio ? audioQuality : videoQuality;
-                const cacheKey = `${videoId}_${format.toLowerCase()}_${quality}`;
+                const cacheKey = `${videoId}_${cleanFormat}_${quality}`;
 
                 let rawDownloadUrl = '';
-
                 const cached = CONVERT_CACHE.get(cacheKey);
                 if (cached && (Date.now() - cached.time < CACHE_TTL_MS)) {
                     console.log(`[⚡ Cache Hit] ส่งลิงก์ทันที: ${cacheKey}`);
                     rawDownloadUrl = cached.url;
                 } else {
-                    rawDownloadUrl = await convertVideoSmart(canonicalUrl, format, quality);
+                    rawDownloadUrl = await convertVideoSmart(canonicalUrl, cleanFormat, quality);
+                    if (CONVERT_CACHE.size >= MAX_CACHE_ENTRIES) {
+                        const oldestKey = CONVERT_CACHE.keys().next().value;
+                        CONVERT_CACHE.delete(oldestKey);
+                    }
                     CONVERT_CACHE.set(cacheKey, { url: rawDownloadUrl, time: Date.now() });
                 }
 
-                const filename = `youtube_${videoId}.${format.toLowerCase()}`;
+                const filename = requestedFilename
+                    ? String(requestedFilename).replace(/[/\\?%*:|"<>]/g, '_').substring(0, 100)
+                    : `youtube_${videoId}.${cleanFormat}`;
                 const safeProxyUrl = `/api/download?fileUrl=${encodeURIComponent(rawDownloadUrl)}&filename=${encodeURIComponent(filename)}`;
 
                 res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
                 return res.end(JSON.stringify({
                     success: true,
                     downloadUrl: safeProxyUrl,
-                    format: format.toUpperCase(),
+                    directUrl: rawDownloadUrl,
+                    format: cleanFormat.toUpperCase(),
                     videoId: videoId,
                     filename: filename
                 }));
@@ -358,8 +485,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 4. Static Files
-    let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
-    if (!filePath.startsWith(PUBLIC_DIR)) {
+    let safeRelPath = 'index.html';
+    try {
+        const decoded = decodeURIComponent(pathname);
+        safeRelPath = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+    } catch {
+        res.writeHead(400);
+        return res.end('Bad Request');
+    }
+
+    const filePath = path.resolve(PUBLIC_DIR, safeRelPath);
+    if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
         res.writeHead(403);
         return res.end('Forbidden');
     }
@@ -378,9 +514,13 @@ const server = http.createServer(async (req, res) => {
     });
 });
 
-server.listen(PORT, () => {
-    console.log(`====================================================`);
-    console.log(`⚡ YT Convert PRO (Stream Proxy Fixed) รันแล้ว!`);
-    console.log(`🌐 Google Chrome: http://localhost:${PORT}`);
-    console.log(`====================================================`);
-});
+if (require.main === module) {
+    server.listen(PORT, () => {
+        console.log(`====================================================`);
+        console.log(`⚡ YT Convert PRO (Stream Proxy Fixed) รันแล้ว!`);
+        console.log(`🌐 Google Chrome: http://localhost:${PORT}`);
+        console.log(`====================================================`);
+    });
+}
+
+module.exports = server;
